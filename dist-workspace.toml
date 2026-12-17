@@ -20,3 +20,8 @@ checksum = "sha256"
 # A tag pushed with GITHUB_TOKEN triggers no workflow, so release-plz
 # dispatches the release workflow for the tag it created instead.
 dispatch-releases = true
+
+# GitHub retired the macos-14 image dist 0.33 picks for this target by
+# default ("The configuration 'macos-14-arm64-us-default' is not supported").
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
