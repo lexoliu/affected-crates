@@ -15,8 +15,29 @@
 //! did). `workspace` is true when a changed path matched a
 //! `mark-changed = "all"` rule or matched no package at all, where listing
 //! packages would pretend precision the diff does not have. A prose-only
-//! diff, whose paths rules map to nothing, selects nothing. Without `--base`
-//! there is no diff and the whole workspace is in scope.
+//! diff, whose paths rules map to nothing, selects nothing. Without
+//! `--base` there is no diff and the whole workspace is in scope.
+//!
+//! A changed `.rs` file whose base and head differ only in comments, doc
+//! text, crate-local lint attributes or `#[cfg(test)]` items is a
+//! non-semantic change: it marks its owning package alone, never the
+//! owner's reverse dependencies, and `comment_only` reports whether every
+//! changed file was one of those or prose and the determinator's own
+//! analysis marks no package (a rule naming packages, or a graph-level
+//! change the file list does not show, keeps it false). `msrv` reports
+//! whether the diff can move the oldest toolchain the workspace builds
+//! with (a `Cargo.lock` change, or a manifest whose `rust-version` or
+//! dependency tables differ); both flags stay on the conservative side — a file
+//! missing or unparsable on either revision counts as a change. `lockfile`
+//! reports whether the root `Cargo.lock` changed. Without `--base`, `msrv`
+//! and `lockfile` are true and `comment_only` is false.
+//!
+//! Beside the determinator's own tables the rules file can carry `[scope]`
+//! (`workspace-wide-share`, the affected share of a lane's packages that
+//! renders `workspace_wide`) and `[[group]]` lanes; `groups` reports each
+//! lane's verdict and its own `packages`/`package_args`/
+//! `nextest_filterset`/`workspace_wide` rendering, so a caller can give
+//! each CI job its lane.
 //!
 //! When the workspace has a root package (manifest at the repository root),
 //! its package directory is the repository root, so every unmatched path
@@ -31,16 +52,19 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::Parser;
-use determinator::{
-    Determinator,
-    rules::{DeterminatorRules, PathMatch},
-};
+use determinator::{Determinator, rules::PathMatch};
 use guppy::{
     CargoMetadata, PackageId,
     graph::{DependencyDirection, PackageGraph},
 };
 use serde::Serialize;
 use tracing::{debug, info};
+
+mod manifest;
+mod scope;
+mod semantic;
+
+use scope::{GroupReport, Scope, Selection};
 
 /// Reports which workspace packages a diff affects.
 #[derive(Parser)]
@@ -69,17 +93,32 @@ struct Report {
     merge_base: Option<String>,
     /// Every package may be affected.
     workspace: bool,
+    /// Every changed file is either prose the rules map to nothing or a
+    /// Rust source whose base and head differ only in comments and other
+    /// non-semantic details, with at least one of the latter, and the
+    /// determinator's own analysis marks no package: a caller can skip
+    /// rebuilding. Always false without `--base`.
+    comment_only: bool,
+    /// The diff can move the oldest toolchain the workspace builds with:
+    /// `Cargo.lock` changed, or a manifest's `rust-version` or dependency
+    /// tables did. Always true without `--base`.
+    msrv: bool,
+    /// The workspace's `Cargo.lock` is among the changed paths. Always
+    /// true without `--base`.
+    lockfile: bool,
     /// Affected package names, sorted.
     affected: Vec<String>,
-    /// `workspace`, the space-separated affected names, or empty.
-    packages: String,
-    /// `packages` as cargo `-p` flags; empty when `workspace` is true.
-    package_args: String,
+    /// The whole-workspace scope, or the affected packages rendered as
+    /// cargo and nextest arguments.
+    #[serde(flatten)]
+    scope: Scope,
     /// Every workspace member's name, sorted.
     members: Vec<String>,
     /// Each changed path with the package owning it by directory, `null`
     /// when a rule consumed it or no package owns it.
     owners: BTreeMap<String, Option<String>>,
+    /// Each `[[group]]` lane's verdict, by name.
+    groups: BTreeMap<String, GroupReport>,
 }
 
 fn git(root: &Utf8Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -243,49 +282,63 @@ fn member_names(graph: &PackageGraph) -> Vec<String> {
     members
 }
 
-fn render(
-    merge_base: Option<String>,
-    workspace: bool,
-    mut affected: Vec<String>,
-    members: Vec<String>,
-    owners: BTreeMap<String, Option<String>>,
-) -> Report {
-    affected.sort_unstable();
-    affected.dedup();
-    let (packages, package_args) = if workspace {
-        ("workspace".to_string(), String::new())
-    } else {
-        (
-            affected.join(" "),
-            affected
-                .iter()
-                .map(|name| format!("-p {name}"))
-                .collect::<Vec<_>>()
-                .join(" "),
-        )
+/// The file at `path` in both revisions, or `None` when either side is
+/// missing it. A created or deleted file is a semantic change by
+/// definition; only a file present in both can be comment-only.
+fn read_both(
+    base_root: &Utf8Path,
+    head_root: &Utf8Path,
+    path: &str,
+) -> Result<Option<(String, String)>> {
+    let read = |root: &Utf8Path| -> Result<Option<String>> {
+        let file = root.join(path);
+        match std::fs::read_to_string(&file) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("reading {file}")),
+        }
     };
-    Report {
-        merge_base,
-        workspace,
-        affected,
-        packages,
-        package_args,
-        members,
-        owners,
-    }
+    Ok(match (read(base_root)?, read(head_root)?) {
+        (Some(base_text), Some(head_text)) => Some((base_text, head_text)),
+        _ => None,
+    })
 }
 
 fn report(args: &Args) -> Result<Report> {
     let head_graph = cargo_metadata(&args.root.join("Cargo.toml"), args.locked)?;
+    let members = member_names(&head_graph);
+    // The rules file is read even without a base: the report carries the
+    // groups in that case too.
+    let rules_text = std::fs::read_to_string(&args.rules)
+        .with_context(|| format!("reading rules file {}", args.rules))?;
+    let rules = scope::Rules::parse(&rules_text)
+        .with_context(|| format!("rules file {} did not parse", args.rules))?;
+    let resolve_groups = |members: &[String]| {
+        rules
+            .groups(members)
+            .context("the rules file does not resolve against this workspace")
+    };
+
     let Some(base) = &args.base else {
         info!("no base revision: the whole workspace is in scope");
-        return Ok(render(
-            None,
-            true,
-            Vec::new(),
-            member_names(&head_graph),
-            BTreeMap::new(),
-        ));
+        let groups = resolve_groups(&members)?;
+        return Ok(Report {
+            merge_base: None,
+            workspace: true,
+            comment_only: false,
+            msrv: true,
+            lockfile: true,
+            affected: Vec::new(),
+            scope: Scope::workspace(),
+            groups: scope::evaluate(
+                &groups,
+                &Selection::Everything,
+                &members,
+                rules.workspace_wide_share,
+            ),
+            members,
+            owners: BTreeMap::new(),
+        });
     };
 
     // The merge-base is the honest comparison point: a pull request's
@@ -294,9 +347,18 @@ fn report(args: &Args) -> Result<Report> {
         .context("merge-base output is not UTF-8")?
         .trim()
         .to_string();
+    // Rename detection would report only a rename's destination, hiding
+    // that the package the file left changed too.
     let changed = git(
         &args.root,
-        &["diff", "--name-only", "-z", &merge_base, "HEAD"],
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &merge_base,
+            "HEAD",
+        ],
     )?
     .split(|&byte| byte == 0)
     .filter(|token| !token.is_empty())
@@ -307,15 +369,10 @@ fn report(args: &Args) -> Result<Report> {
     let base_worktree = BaseWorktree::add(&args.root, &merge_base)?;
     let base_graph = cargo_metadata(&base_worktree.path.join("Cargo.toml"), false)?;
 
-    let rules_text = std::fs::read_to_string(&args.rules)
-        .with_context(|| format!("reading rules file {}", args.rules))?;
-    let rules = DeterminatorRules::parse(&rules_text)
-        .with_context(|| format!("rules file {} did not parse", args.rules))?;
     let mut determinator = Determinator::new(&base_graph, &head_graph);
     determinator
-        .set_rules(&rules)
+        .set_rules(&rules.determinator)
         .context("the rules file does not resolve against this workspace")?;
-    determinator.add_changed_paths(changed.iter().map(String::as_str));
 
     let root = RootOwnership::new(&head_graph);
 
@@ -325,10 +382,18 @@ fn report(args: &Args) -> Result<Report> {
     // `workspace` rather than a list that happens to equal it.
     let mut workspace = false;
     let mut owners: BTreeMap<String, Option<String>> = BTreeMap::new();
-    // Packages the rules swallowed but that own the file anyway; reverse
-    // dependencies are not pulled in, since an include_str'd document
-    // compiles into its owning crate alone.
+    // Packages the rules swallowed but that own the file anyway, and the
+    // owners of non-semantic Rust changes; reverse dependencies are not
+    // pulled in, since an include_str'd document or a comment compiles
+    // into its owning crate alone.
     let mut manual_affected: BTreeSet<String> = BTreeSet::new();
+    // The paths fed to the determinator: every change except non-semantic
+    // Rust changes, which mark their owner alone.
+    let mut semantic_paths: Vec<&String> = Vec::new();
+    let mut nonsemantic_seen = false;
+    // `comment_only` also requires every other path to be prose: a rule
+    // matched it and no package owns it.
+    let mut only_inert = true;
     for path in &changed {
         let utf8 = Utf8Path::new(path);
         let mut matched: Vec<&PackageId> = Vec::new();
@@ -337,18 +402,24 @@ fn report(args: &Args) -> Result<Report> {
         match verdict {
             PathMatch::RuleMatchedAll | PathMatch::NoMatches => {
                 workspace = true;
+                only_inert = false;
                 owners.insert(path.clone(), None);
+                semantic_paths.push(path);
             }
-            PathMatch::RuleMatched(_) => match ancestor_owner(&head_graph, utf8) {
-                Some(id) if !root_fallthrough(&root, &id, utf8) => {
-                    let name = package_name(&head_graph, &id);
-                    manual_affected.insert(name.clone());
-                    owners.insert(path.clone(), Some(name));
+            PathMatch::RuleMatched(_) => {
+                semantic_paths.push(path);
+                match ancestor_owner(&head_graph, utf8) {
+                    Some(id) if !root_fallthrough(&root, &id, utf8) => {
+                        let name = package_name(&head_graph, &id);
+                        manual_affected.insert(name.clone());
+                        owners.insert(path.clone(), Some(name));
+                        only_inert = false;
+                    }
+                    _ => {
+                        owners.insert(path.clone(), None);
+                    }
                 }
-                _ => {
-                    owners.insert(path.clone(), None);
-                }
-            },
+            }
             PathMatch::AncestorMatched => {
                 match matched
                     .iter()
@@ -356,14 +427,51 @@ fn report(args: &Args) -> Result<Report> {
                     .find(|id| !root_fallthrough(&root, id, utf8))
                 {
                     Some(id) => {
-                        owners.insert(path.clone(), Some(package_name(&head_graph, id)));
+                        let name = package_name(&head_graph, id);
+                        owners.insert(path.clone(), Some(name.clone()));
+                        if utf8.extension() == Some("rs")
+                            && read_both(&base_worktree.path, &args.root, path)?.is_some_and(
+                                |(base_text, head_text)| !semantic::differs(&base_text, &head_text),
+                            )
+                        {
+                            manual_affected.insert(name);
+                            nonsemantic_seen = true;
+                        } else {
+                            semantic_paths.push(path);
+                            only_inert = false;
+                        }
                     }
                     None => {
                         workspace = true;
+                        only_inert = false;
                         owners.insert(path.clone(), None);
+                        semantic_paths.push(path);
                     }
                 }
             }
+        }
+    }
+    determinator.add_changed_paths(semantic_paths.iter().map(|path| path.as_str()));
+
+    // `msrv` widens on doubt: a manifest that went missing or stopped
+    // parsing is reported as moving the floor rather than guessed at.
+    let mut lockfile = false;
+    let mut msrv = false;
+    for path in &changed {
+        if path == "Cargo.lock" {
+            lockfile = true;
+            msrv = true;
+        } else if path == "Cargo.toml" || path.ends_with("/Cargo.toml") {
+            msrv |= match read_both(&base_worktree.path, &args.root, path)? {
+                Some((base_text, head_text)) => match (
+                    manifest::floor_inputs(&base_text),
+                    manifest::floor_inputs(&head_text),
+                ) {
+                    (Some(base), Some(head)) => base != head,
+                    _ => true,
+                },
+                None => true,
+            };
         }
     }
 
@@ -373,15 +481,46 @@ fn report(args: &Args) -> Result<Report> {
         .packages(DependencyDirection::Forward)
         .map(|metadata| metadata.name().to_string())
         .collect();
+    // The determinator's own verdict must also be empty: a path a rule
+    // maps to packages, or a graph change it finds on its own, is not a
+    // comment-only diff whatever the file list looked like.
+    let comment_only = !workspace && nonsemantic_seen && only_inert && affected.is_empty();
     affected.extend(manual_affected);
+    affected.sort_unstable();
+    affected.dedup();
 
-    Ok(render(
-        Some(merge_base),
+    let affected_set: BTreeSet<String> = affected.iter().cloned().collect();
+    let changed_owners: BTreeSet<String> = owners.values().flatten().cloned().collect();
+    let groups = resolve_groups(&members)?;
+    let selection = if workspace {
+        Selection::Workspace { paths: &changed }
+    } else {
+        Selection::Packages {
+            affected: &affected_set,
+            changed: &changed_owners,
+            paths: &changed,
+        }
+    };
+    let groups = scope::evaluate(&groups, &selection, &members, rules.workspace_wide_share);
+
+    let scope = if workspace {
+        Scope::workspace()
+    } else {
+        Scope::listed(&affected, members.len(), rules.workspace_wide_share)
+    };
+
+    Ok(Report {
+        merge_base: Some(merge_base),
         workspace,
+        comment_only,
+        msrv,
+        lockfile,
         affected,
-        member_names(&head_graph),
+        scope,
+        members,
         owners,
-    ))
+        groups,
+    })
 }
 
 fn package_name(graph: &PackageGraph, id: &PackageId) -> String {

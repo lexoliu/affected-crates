@@ -2,9 +2,11 @@ name: Affected crates
 description: >
   Selects the workspace packages a diff affects: the changed packages plus
   every reverse dependency, `workspace` when a path no rule names changes,
-  and nothing for prose-only changes. The repository must be checked out
-  with enough history to reach the base revision (`fetch-depth: 0`) and
-  have a Rust toolchain with cargo on the PATH.
+  and nothing for prose-only changes. Comment-only Rust changes mark their
+  owning package alone, and the rules file's `[[group]]` lanes each get a
+  verdict of their own. The repository must be checked out with enough
+  history to reach the base revision (`fetch-depth: 0`) and have a Rust
+  toolchain with cargo on the PATH.
 
 inputs:
   base:
@@ -41,6 +43,39 @@ outputs:
   workspace:
     description: "`true` when every package is in scope."
     value: ${{ steps.run.outputs.workspace }}
+  nextest-filterset:
+    description: >
+      The affected packages as a cargo nextest filterset: `all()` for the
+      whole workspace, `none()` for an empty selection, so it can always be
+      passed to `-E` as-is.
+    value: ${{ steps.run.outputs.nextest-filterset }}
+  workspace-wide:
+    description: >
+      `true` when the whole workspace is in scope or the affected share of
+      its packages reaches the rules file's `workspace-wide-share`.
+    value: ${{ steps.run.outputs.workspace-wide }}
+  comment-only:
+    description: >
+      `true` when every changed file is prose or a Rust source differing
+      only in comments, doc text, crate-local lint attributes or
+      `#[cfg(test)]` items: only the owning packages need checking, and
+      their dependents nothing.
+    value: ${{ steps.run.outputs.comment-only }}
+  msrv:
+    description: >
+      `true` when the diff can move the oldest toolchain the workspace
+      builds with (Cargo.lock, or a manifest's rust-version or dependency
+      tables).
+    value: ${{ steps.run.outputs.msrv }}
+  lockfile:
+    description: "`true` when the workspace's Cargo.lock changed."
+    value: ${{ steps.run.outputs.lockfile }}
+  groups:
+    description: >
+      The `[[group]]` lanes' verdicts as compact JSON; read one lane's
+      verdict as `fromJSON(steps.<id>.outputs.groups).<name>.hit` and its
+      package list as `.<name>.packages`.
+    value: ${{ steps.run.outputs.groups }}
   report:
     description: >
       The tool's whole JSON report, for callers that need its other fields
@@ -133,5 +168,5 @@ runs:
           *) echo "::error::locked must be true or false, got '${LOCKED}'"; exit 1 ;;
         esac
         report="$("${DIR}/affected-crates" "${args[@]}")"
-        jq -r '"packages=\(.packages)", "package-args=\(.package_args)", "workspace=\(.workspace)"' <<<"${report}" >> "${GITHUB_OUTPUT}"
+        jq -r '"packages=\(.packages)", "package-args=\(.package_args)", "workspace=\(.workspace)", "nextest-filterset=\(.nextest_filterset)", "workspace-wide=\(.workspace_wide)", "comment-only=\(.comment_only)", "msrv=\(.msrv)", "lockfile=\(.lockfile)", "groups=\(.groups | tojson)"' <<<"${report}" >> "${GITHUB_OUTPUT}"
         echo "report=${report}" >> "${GITHUB_OUTPUT}"
